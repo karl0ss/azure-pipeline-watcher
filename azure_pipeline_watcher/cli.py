@@ -28,10 +28,8 @@ MAX_BUILDS = 500
 HISTORY_MAX_AGE = timedelta(hours=24)
 HISTORY_MAX_ENTRIES = 100
 
-RUNNING_STATES = {"notStarted", "inProgress", "cancelling"}
 FINISHED_STATES = {"completed"}
 FINISHED_STATUSES = {"completed", "cancelled"}
-RUNNING_STATUSES = {"inProgress"}
 
 
 class AuthError(Exception):
@@ -312,26 +310,45 @@ def ensure_utc(dt: datetime) -> datetime:
     return dt
 
 
-def fetch_builds(org_name: str, project: str, access_token: str) -> List[Dict[str, Any]]:
+def fetch_builds(
+    org_name: str,
+    project: str,
+    access_token: str,
+    status_filter: Optional[str] = None,
+    min_time: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
     """
     Fetch builds for a project, paginating until exhausted or capped.
+
+    The unfiltered builds list is not reliable for finding recent or running
+    builds (recently started builds can be missing from it), so callers
+    should use server-side filters: status_filter for running/queued builds,
+    min_time (finish-time bound) for finished builds.
 
     Args:
         org_name: Azure DevOps organization name.
         project: Project name within the organization.
         access_token: Azure DevOps access token for authentication.
+        status_filter: Optional server-side status filter, e.g. "inProgress"
+            or "notStarted".
+        min_time: Optional server-side finish-time lower bound.
 
     Returns:
-        A list of build dictionaries (up to MAX_BUILDS most recent).
+        A list of build dictionaries (up to MAX_BUILDS).
 
     Raises:
         AuthError: If the API returns 401/403, signalling a token refresh.
         RuntimeError: On other HTTP or connection failures.
     """
     project_name_encoded = urllib.parse.quote(project)
+    query = ["api-version=7.1", f"$top={PAGE_SIZE}", "$expand=definition"]
+    if status_filter:
+        query.append(f"statusFilter={status_filter}")
+    if min_time is not None:
+        query.append("minTime=" + min_time.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     base_url = (
-        f"https://dev.azure.com/{org_name}/{project_name_encoded}"
-        f"/_apis/build/builds?api-version=7.1&$top={PAGE_SIZE}&$expand=definition"
+        f"https://dev.azure.com/{org_name}/{project_name_encoded}/_apis/build/builds?"
+        + "&".join(query)
     )
     headers = {"Authorization": f"Bearer {access_token}"}
 
@@ -373,12 +390,6 @@ def requested_by_user(build: Dict[str, Any], user: Tuple[str, str, str]) -> bool
     if display_name and (requested_for.get('displayName') or '') == display_name:
         return True
     return False
-
-
-def is_running_build(build: Dict[str, Any]) -> bool:
-    state = build.get('state', '')
-    status = build.get('status', '')
-    return state in RUNNING_STATES or status in RUNNING_STATUSES
 
 
 def is_finished_build(build: Dict[str, Any]) -> bool:
@@ -661,28 +672,48 @@ def run_watcher() -> None:
     credential = DefaultAzureCredential()
     access_token, credential = get_access_token(credential)
 
-    def fetch_with_auth() -> List[Dict[str, Any]]:
+    def fetch_with_auth(
+        status_filter: Optional[str] = None,
+        min_time: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
         nonlocal credential, access_token
         try:
-            return fetch_builds(org_name, project_name, access_token)
+            return fetch_builds(org_name, project_name, access_token, status_filter, min_time)
         except AuthError:
             access_token, credential = get_access_token(None)
-            return fetch_builds(org_name, project_name, access_token)
+            return fetch_builds(org_name, project_name, access_token, status_filter, min_time)
 
-    def get_builds_or_warn() -> List[Dict[str, Any]]:
+    def get_builds_or_warn(
+        status_filter: Optional[str] = None,
+        min_time: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
         try:
-            return fetch_with_auth()
+            return fetch_with_auth(status_filter, min_time)
         except Exception as e:
             print(f"Error: Failed to fetch builds: {e}")
             return []
+
+    def fetch_running() -> List[Dict[str, Any]]:
+        running: List[Dict[str, Any]] = []
+        seen_ids = set()
+        for status_filter in ("inProgress", "notStarted"):
+            for build in get_builds_or_warn(status_filter=status_filter):
+                if build.get("id") not in seen_ids:
+                    seen_ids.add(build.get("id"))
+                    running.append(build)
+        return running
+
+    def fetch_finished() -> List[Dict[str, Any]]:
+        return get_builds_or_warn(min_time=datetime.now(timezone.utc) - HISTORY_MAX_AGE)
 
     finished_pipelines_history: Dict[Any, Dict[str, Any]] = {}
     script_start_time = datetime.now(timezone.utc)
     notification_floor = script_start_time
 
-    builds = get_builds_or_warn()
+    running_builds = fetch_running()
+    finished_builds = fetch_finished()
 
-    for pipeline in builds:
+    for pipeline in finished_builds:
         if not is_finished_build(pipeline) or not requested_by_user(pipeline, user):
             continue
         finish_time = parse_iso_datetime(pipeline.get('finishTime'))
@@ -690,7 +721,7 @@ def run_watcher() -> None:
             continue
         finished_pipelines_history[pipeline.get('id')] = pipeline
 
-    running_pipelines = [b for b in builds if is_running_build(b) and requested_by_user(b, user)]
+    running_pipelines = [b for b in running_builds if requested_by_user(b, user)]
     display_pipelines_tabular(running_pipelines, title="Running", print_header=True, polling_interval_minutes=polling_interval_minutes)
     display_pipelines_tabular(list(finished_pipelines_history.values()), title="Finished", print_header=False, polling_interval_minutes=polling_interval_minutes)
 
@@ -700,10 +731,11 @@ def run_watcher() -> None:
         time.sleep(polling_interval_minutes * 60)
         clear_screen()
 
-        builds = get_builds_or_warn()
+        running_builds = fetch_running()
+        finished_builds = fetch_finished()
 
         new_finished_pipelines = []
-        for pipeline in builds:
+        for pipeline in finished_builds:
             if not is_finished_build(pipeline) or not requested_by_user(pipeline, user):
                 continue
             finish_time = parse_iso_datetime(pipeline.get('finishTime'))
@@ -730,7 +762,7 @@ def run_watcher() -> None:
             print(f"{'=' * 50}\n")
             play_notification()
 
-        running_pipelines = [b for b in builds if is_running_build(b) and requested_by_user(b, user)]
+        running_pipelines = [b for b in running_builds if requested_by_user(b, user)]
         display_pipelines_tabular(running_pipelines, title="Running", polling_interval_minutes=polling_interval_minutes)
         display_pipelines_tabular(list(finished_pipelines_history.values()), title="Finished", print_header=False, polling_interval_minutes=polling_interval_minutes)
 
