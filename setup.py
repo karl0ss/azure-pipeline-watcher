@@ -10,7 +10,7 @@ with open("requirements.txt", "r") as f:
 
 setup(
     name="azure-pipeline-watcher",
-    version="1.0.0",
+    version="1.0.1",
     author="Karl Hudgell",
     author_email="karl@k-world.me.uk",
     description="Monitor Azure DevOps pipelines for the currently logged-in user",

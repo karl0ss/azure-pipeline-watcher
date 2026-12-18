@@ -1,26 +1,41 @@
 """
 Azure Pipeline Watcher - Monitor Azure DevOps pipelines.
- 
+
 This module provides the CLI interface for the pipeline watcher.
 """
 
+import argparse
 import json
 import os
+import re
+import subprocess
 import sys
 import time
-import webbrowser
-import requests
-import subprocess
+import urllib.parse
 from datetime import datetime, timedelta, timezone
-from typing import List, Dict, Any, Optional
-from dateutil.parser import isoparse
-from tabulate import tabulate
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
 from azure.identity import DefaultAzureCredential
+from dateutil.parser import isoparse
+
 from . import __version__
 
-# Type aliases for better readability
-PipelineData = Dict[str, Any]
-PipelineList = List[Dict[str, Any]]
+AZURE_DEVOPS_RESOURCE = "499b84ac-1321-427f-aa17-267ca6975798"
+REQUEST_TIMEOUT = (10, 60)
+PAGE_SIZE = 100
+MAX_BUILDS = 500
+HISTORY_MAX_AGE = timedelta(hours=24)
+HISTORY_MAX_ENTRIES = 100
+
+RUNNING_STATES = {"notStarted", "inProgress", "cancelling"}
+FINISHED_STATES = {"completed"}
+FINISHED_STATUSES = {"completed", "cancelled"}
+RUNNING_STATUSES = {"inProgress"}
+
+
+class AuthError(Exception):
+    """Raised when the API rejects the access token (401/403)."""
 
 
 def get_config_dir() -> str:
@@ -90,7 +105,7 @@ def save_config(config: Dict[str, Any]) -> None:
     print(f"Configuration saved to {config_path}")
 
 
-def init_config(organization: str | None = None, project: str | None = None) -> None:
+def init_config(organization: Optional[str] = None, project: Optional[str] = None) -> None:
     """
     Initialize configuration file interactively or with provided values.
 
@@ -111,13 +126,12 @@ def init_config(organization: str | None = None, project: str | None = None) -> 
     """
     config_dir = get_config_dir()
     os.makedirs(config_dir, exist_ok=True)
-    config_path = get_config_path()
-    
+
     if organization is None:
         organization = input("Enter your Azure DevOps organization name: ").strip()
     if project is None:
         project = input("Enter your Azure DevOps project name: ").strip()
-    
+
     config = {
         "azure_devops": {
             "organization": organization,
@@ -125,7 +139,7 @@ def init_config(organization: str | None = None, project: str | None = None) -> 
         },
         "polling_interval_minutes": 10
     }
-    
+
     save_config(config)
 
 
@@ -141,20 +155,15 @@ def play_notification() -> None:
     """
     try:
         if sys.platform == 'win32':
-            # Windows: Use winsound for a simple beep
             import winsound
-            # Beep at 800 Hz for 300ms
             winsound.Beep(800, 300)
         elif sys.platform == 'darwin':
-            # macOS: Use afplay with a system sound
             subprocess.run(
                 ["afplay", "/System/Library/Sounds/Glass.aiff"],
                 capture_output=True,
                 check=False
             )
         else:
-            # Linux: Use paplay or aplay with a sample sound if available
-            # Try various common Linux notification sounds
             sound_files = [
                 "/usr/share/sounds/notifications/basso.ogg",
                 "/usr/share/sounds/gnome-default-alert.ogg",
@@ -179,92 +188,108 @@ def play_notification() -> None:
                             return
                         except FileNotFoundError:
                             continue
-            # Fallback: print a bell character
             print('\a', end='')
     except Exception:
-        pass  # Silent fail if notification doesn't work
+        pass
 
 
-def get_access_token(credential: Any = None, max_retries: int = 3) -> tuple[str, Any]:
+def get_access_token(credential: Optional[Any] = None, max_retries: int = 3) -> Tuple[str, Any]:
     """
-    Get access token from Azure using Azure SDK.
-    
-    Uses the DefaultAzureCredential which supports multiple authentication methods:
+    Get an access token for Azure DevOps, with retries.
+
+    Uses DefaultAzureCredential, which supports multiple authentication methods:
     - Azure CLI login (az login)
     - Managed Identity
     - Service Principal with client secret/cert
     - Environment variables
-    
+
+    The credential caches tokens internally and refreshes them close to
+    expiry, so this only needs to be called once at startup and again when
+    the API rejects the token.
+
     Args:
-        credential: Optional existing credential to refresh. If None, creates a new one.
+        credential: Optional existing credential. If None, creates a new one.
         max_retries: Maximum number of retry attempts (default: 3).
-    
+
     Returns:
         A tuple of (access_token_string, credential_instance).
         The credential instance may be newly created if the original failed.
-    
+
     Raises:
         SystemExit: If no valid credentials are available after all retries.
-    
-    Note:
-        Resource ID 499b84ac-1321-427f-aa17-267ca6975798 is for Azure DevOps.
     """
-    import time
-    
     for attempt in range(max_retries):
         try:
-            # Use DefaultAzureCredential which automatically uses az CLI login
             if credential is None:
                 credential = DefaultAzureCredential()
-            token = credential.get_token("499b84ac-1321-427f-aa17-267ca6975798/.default")
+            token = credential.get_token(f"{AZURE_DEVOPS_RESOURCE}/.default")
             return token.token, credential
         except Exception as e:
             if attempt < max_retries - 1:
-                # Create a fresh credential and retry
                 print(f"Warning: Failed to get access token (attempt {attempt + 1}/{max_retries}). Creating fresh credential...")
                 print(f"Details: {e}")
-                time.sleep(1)  # Brief pause before retry
+                time.sleep(1)
                 credential = DefaultAzureCredential()
             else:
-                # Final attempt failed
                 print(f"Error: Failed to get Azure access token after {max_retries} attempts.")
                 print("Please run 'az login' to authenticate with Azure.")
                 print(f"Details: {e}")
                 sys.exit(1)
 
 
-def get_current_user_info() -> tuple[str, str]:
+def get_current_user_info() -> Tuple[str, str, str]:
     """
-    Get the email and username of the currently logged-in Azure user.
+    Get identity details of the currently logged-in Azure user.
+
+    Tries 'az ad signed-in-user show' first (gives display name and object
+    id, which allow exact matching against build requestedFor entries), and
+    falls back to 'az account show' (email only).
 
     Returns:
-        A tuple containing (email, username) of the currently logged-in user.
+        A tuple of (email, display_name, object_id). display_name and
+        object_id are empty strings when unavailable.
 
     Raises:
-        SystemExit: If the Azure CLI command fails (e.g., not logged in).
+        SystemExit: If the Azure CLI commands fail (e.g., not logged in).
     """
+    use_shell = sys.platform == 'win32'
     try:
-        use_shell = sys.platform == 'win32'
         result = subprocess.run(
-            ["az", "account", "show", "--out", "json"],
+            ["az", "ad", "signed-in-user", "show", "--out", "json"],
             capture_output=True,
             text=True,
             check=True,
             shell=use_shell
         )
         account_info = json.loads(result.stdout)
-        email = account_info.get("user", {}).get("name", "unknown")
-        username = email.split('@')[0] if '@' in email else email
-        return (email, username)
-    except subprocess.CalledProcessError as e:
-        print("Error: Failed to get Azure account information.")
-        print(f"Details: {e.stderr}")
-        sys.exit(1)
+        email = account_info.get("userPrincipalName") or account_info.get("mail") or "unknown"
+        display_name = account_info.get("displayName", "")
+        object_id = account_info.get("id", "")
+        return (email, display_name, object_id)
+    except (subprocess.CalledProcessError, json.JSONDecodeError):
+        try:
+            result = subprocess.run(
+                ["az", "account", "show", "--out", "json"],
+                capture_output=True,
+                text=True,
+                check=True,
+                shell=use_shell
+            )
+            account_info = json.loads(result.stdout)
+            email = account_info.get("user", {}).get("name", "unknown")
+            return (email, "", "")
+        except (subprocess.CalledProcessError, json.JSONDecodeError) as e:
+            print("Error: Failed to get Azure account information.")
+            stderr = getattr(e, "stderr", None)
+            if stderr:
+                print(f"Details: {stderr}")
+            sys.exit(1)
 
 
-def parse_iso_datetime(value: str) -> datetime | None:
+def parse_iso_datetime(value: Optional[str]) -> Optional[datetime]:
     """
-    Parse ISO format datetime string.
+    Parse an ISO format datetime string, returning None on missing or
+    malformed input so a single bad timestamp cannot break a whole fetch.
 
     Args:
         value: The ISO format datetime string to parse.
@@ -274,151 +299,116 @@ def parse_iso_datetime(value: str) -> datetime | None:
     """
     if not value:
         return None
-    return isoparse(value)
+    try:
+        return isoparse(value)
+    except (ValueError, TypeError):
+        return None
 
 
-def list_running_pipelines(org_name: str, project: str, access_token: str, user_email: str, user_name: str) -> List[Dict[str, Any]]:
+def ensure_utc(dt: datetime) -> datetime:
+    """Treat naive datetimes from the API as UTC so comparisons are safe."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def fetch_builds(org_name: str, project: str, access_token: str) -> List[Dict[str, Any]]:
     """
-    List all running pipelines in a project for the current user.
+    Fetch builds for a project, paginating until exhausted or capped.
 
     Args:
         org_name: Azure DevOps organization name.
         project: Project name within the organization.
         access_token: Azure DevOps access token for authentication.
-        user_email: The email address of the current user.
-        user_name: The display name of the current user.
 
     Returns:
-        A list of pipeline dictionaries that are currently running
-        and were triggered by the current user.
+        A list of build dictionaries (up to MAX_BUILDS most recent).
 
-    Note:
-        This function filters pipelines by checking if the user's name
-        or email appears in the 'requestedFor' field of the pipeline.
+    Raises:
+        AuthError: If the API returns 401/403, signalling a token refresh.
+        RuntimeError: On other HTTP or connection failures.
     """
-    import urllib.parse
     project_name_encoded = urllib.parse.quote(project)
-    builds_url = f"https://dev.azure.com/{org_name}/{project_name_encoded}/_apis/build/builds?api-version=7.1&$expand=definition"
-    
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json"
-    }
-    
-    try:
-        response = requests.get(builds_url, headers=headers)
+    base_url = (
+        f"https://dev.azure.com/{org_name}/{project_name_encoded}"
+        f"/_apis/build/builds?api-version=7.1&$top={PAGE_SIZE}&$expand=definition"
+    )
+    headers = {"Authorization": f"Bearer {access_token}"}
+
+    builds: List[Dict[str, Any]] = []
+    url: Optional[str] = base_url
+    while url:
+        try:
+            response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+        except requests.RequestException as e:
+            raise RuntimeError(f"Failed to fetch builds: {e}")
+
+        if response.status_code in (401, 403):
+            raise AuthError(f"API returned {response.status_code}; access token may be stale.")
         if response.status_code != 200:
-            print(f"Error: Failed to get builds. Status: {response.status_code}")
-            print(f"Response: {response.text}")
-            return []
-        
+            raise RuntimeError(f"Failed to get builds. Status: {response.status_code}. Response: {response.text}")
+
         builds_data = response.json()
-        builds = builds_data.get('value', [])
-        
-        # Filter to only running builds for the current user
-        running_pipelines = []
-        for build in builds:
-            state = build.get('state', '')
-            status = build.get('status', '')
-            is_running = (state in ['inProgress', 'queueing'] or 
-                         status in ['inProgress', 'queueing', 'partiallySucceeded'])
-            
-            # Check if this build was triggered by the current user
-            requested_for = build.get('requestedFor', {})
-            requested_for_name = requested_for.get('displayName', '') if requested_for else ''
-            requested_for_email = requested_for.get('uniqueName', '') if requested_for else ''
-            
-            if is_running and (user_name.lower() in requested_for_name.lower() or 
-                               user_email.lower() in requested_for_email.lower()):
-                running_pipelines.append(build)
-        
-        return running_pipelines
-        
-    except Exception as e:
-        print(f"Error: Failed to fetch builds: {e}")
-        return []
+        builds.extend(builds_data.get('value', []))
+
+        continuation = response.headers.get('x-ms-continuationtoken')
+        if not continuation or len(builds) >= MAX_BUILDS:
+            break
+        url = f"{base_url}&continuationToken={urllib.parse.quote(str(continuation))}"
+
+    return builds
 
 
-def list_finished_pipelines(org_name: str, project: str, access_token: str, user_email: str, user_name: str, since_time: Optional[datetime] = None) -> List[Dict[str, Any]]:
+def requested_by_user(build: Dict[str, Any], user: Tuple[str, str, str]) -> bool:
     """
-    List all finished pipelines in a project for the current user.
-
-    Args:
-        org_name: Azure DevOps organization name.
-        project: Project name within the organization.
-        access_token: Azure DevOps access token for authentication.
-        user_email: The email address of the current user.
-        user_name: The display name of the current user.
-        since_time: Optional start time - if provided, only pipelines finished after this time are returned.
-
-    Returns:
-        A list of pipeline dictionaries that have finished and were triggered by the current user.
-
-    Note:
-        This function filters pipelines by checking if the user's name
-        or email appears in the 'requestedFor' field of the pipeline.
+    Check whether a build was requested by the given user, using exact
+    matches on unique name (email), object id, or display name.
     """
-    import urllib.parse
-    project_name_encoded = urllib.parse.quote(project)
-    
-    # Get all builds without status filter (to get all finished states)
-    builds_url = f"https://dev.azure.com/{org_name}/{project_name_encoded}/_apis/build/builds?api-version=7.1&$expand=definition"
-    
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/json"
-    }
-    
-    try:
-        response = requests.get(builds_url, headers=headers)
-        if response.status_code != 200:
-            print(f"Error: Failed to get builds. Status: {response.status_code}")
-            print(f"Response: {response.text}")
-            return []
-        
-        builds_data = response.json()
-        builds = builds_data.get('value', [])
-        
-        # Filter to only finished builds for the current user within the time window
-        finished_pipelines = []
-        for build in builds:
-            state = build.get('state', '')
-            status = build.get('status', '')
-            
-            # Check if build is in finished state (not inProgress or queueing)
-            is_finished = (state == 'completed' or 
-                          status in ['completed', 'succeeded', 'failed', 'cancelled', 'partiallySucceeded'])
-            
-            if not is_finished:
+    email, display_name, object_id = user
+    requested_for = build.get('requestedFor') or {}
+    if email and (requested_for.get('uniqueName') or '').lower() == email.lower():
+        return True
+    if object_id and requested_for.get('id') == object_id:
+        return True
+    if display_name and (requested_for.get('displayName') or '') == display_name:
+        return True
+    return False
+
+
+def is_running_build(build: Dict[str, Any]) -> bool:
+    state = build.get('state', '')
+    status = build.get('status', '')
+    return state in RUNNING_STATES or status in RUNNING_STATUSES
+
+
+def is_finished_build(build: Dict[str, Any]) -> bool:
+    state = build.get('state', '')
+    status = build.get('status', '')
+    return state in FINISHED_STATES or status in FINISHED_STATUSES
+
+
+def trim_finished_history(history: Dict[Any, Dict[str, Any]]) -> Dict[Any, Dict[str, Any]]:
+    """
+    Keep finished-pipeline history bounded: drop entries older than
+    HISTORY_MAX_AGE and cap the list at HISTORY_MAX_ENTRIES most recent.
+    """
+    cutoff = datetime.now(timezone.utc) - HISTORY_MAX_AGE
+    kept: List[Tuple[datetime, Dict[str, Any]]] = []
+    for pipeline in history.values():
+        finish_time = parse_iso_datetime(pipeline.get('finishTime'))
+        if finish_time is not None:
+            finish_time = ensure_utc(finish_time)
+            if finish_time < cutoff:
                 continue
-            
-            # Parse finish time
-            finish_time = parse_iso_datetime(build.get('finishTime'))
-            if not finish_time:
-                continue
-            
-            # Convert to UTC for comparison
-            if finish_time.tzinfo is None:
-                finish_time = finish_time.replace(tzinfo=timezone.utc)
-            
-            # Check if finished after the since_time (if provided)
-            if since_time and finish_time < since_time:
-                continue
-            
-            # Check if this build was triggered by the current user
-            requested_for = build.get('requestedFor', {})
-            requested_for_name = requested_for.get('displayName', '') if requested_for else ''
-            requested_for_email = requested_for.get('uniqueName', '') if requested_for else ''
-            
-            if (user_name.lower() in requested_for_name.lower() or 
-                user_email.lower() in requested_for_email.lower()):
-                finished_pipelines.append(build)
-        
-        return finished_pipelines
-        
-    except Exception as e:
-        print(f"Error: Failed to fetch builds: {e}")
-        return []
+        else:
+            finish_time = datetime.min.replace(tzinfo=timezone.utc)
+        kept.append((finish_time, pipeline))
+
+    kept.sort(key=lambda item: item[0])
+    trimmed: Dict[Any, Dict[str, Any]] = {}
+    for _, pipeline in kept[-HISTORY_MAX_ENTRIES:]:
+        trimmed[pipeline.get('id')] = pipeline
+    return trimmed
 
 
 def format_pipeline_info(run: Dict[str, Any]) -> Dict[str, Any]:
@@ -442,7 +432,7 @@ def format_pipeline_info(run: Dict[str, Any]) -> Dict[str, Any]:
     raw_result = run.get('result', '')
     raw_status = run.get('status', 'N/A')
     friendly_status = raw_result if raw_result else raw_status
-    
+
     result = {
         "id": run.get('id', 'N/A'),
         "name": run.get('name', 'N/A'),
@@ -455,49 +445,79 @@ def format_pipeline_info(run: Dict[str, Any]) -> Dict[str, Any]:
         "build_url": "",
         "finish_time_str": ""
     }
-    
-    # Get requested for info
-    requested_for = run.get('requestedFor', {})
+
+    requested_for = run.get('requestedFor') or {}
     if requested_for:
         result["requested_for"] = requested_for.get('displayName', '')
-    
-    # Parse timestamps
+
     result["queue_time"] = parse_iso_datetime(run.get('queueTime'))
     result["start_time"] = parse_iso_datetime(run.get('startTime'))
     result["finish_time"] = parse_iso_datetime(run.get('finishTime'))
-    
-    # Get pipeline name from definition
-    definition = run.get('definition', {})
-    if definition and isinstance(definition, dict):
+
+    definition = run.get('definition') or {}
+    if isinstance(definition, dict):
         result["name"] = definition.get('name', run.get('name', 'N/A'))
-    else:
-        result["name"] = run.get('name', 'N/A')
-    
-    # Build URL for hyperlink (use web URL instead of REST API URL)
+
     if result["url"]:
-        # Convert REST API URL to web URL
-        # API URL format: https://dev.azure.com/org/project/_apis/build/Builds/209231 (capital B)
-        # Web URL format: https://dev.azure.com/org/project/_build/results?buildId=209231
-        # Replace _apis/build/Builds with _build/results?buildId=
-        result["build_url"] = result["url"].replace("/_apis/build/Builds/", "/_build/results?buildId=")
-    
-    # Calculate duration
+        match = re.search(r"(.+?)/_apis/build/builds/(\d+)", result["url"], re.IGNORECASE)
+        if match:
+            result["build_url"] = f"{match.group(1)}/_build/results?buildId={match.group(2)}"
+
     if result["start_time"] and result["finish_time"]:
         duration = result["finish_time"] - result["start_time"]
         result["duration"] = str(duration).split('.')[0]
-        # Format finish time for finished pipelines
-        if result["finish_time"]:
-            result["finish_time_str"] = result["finish_time"].strftime('%H:%M:%S')
+        result["finish_time_str"] = result["finish_time"].strftime('%H:%M:%S')
     elif result["start_time"]:
-        # Convert start_time to local timezone for duration calculation
         local_time = result["start_time"].astimezone()
         now = datetime.now(timezone.utc).astimezone()
         duration = now - local_time
         result["duration"] = str(duration).split('.')[0]
     else:
         result["duration"] = "N/A"
-    
+
     return result
+
+
+OSC8_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;]*[A-Za-z]")
+
+
+def visible_width(text: str) -> int:
+    """Length of text as rendered by the terminal, ignoring escape sequences."""
+    return len(OSC8_RE.sub("", text))
+
+
+def render_table(headers: List[str], rows: List[List[str]]) -> str:
+    """
+    Render a pipe-style table, padding cells by visible width so cells
+    containing OSC 8 hyperlinks stay aligned.
+    """
+    widths = [
+        max(visible_width(h), *(visible_width(row[i]) for row in rows))
+        for i, h in enumerate(headers)
+    ]
+
+    def format_row(cells: List[str]) -> str:
+        return "| " + " | ".join(
+            cell + " " * (width - visible_width(cell))
+            for cell, width in zip(cells, widths)
+        ) + " |"
+
+    separator = "|" + "|".join("-" * (width + 2) for width in widths) + "|"
+    return "\n".join([format_row(headers), separator] + [format_row(row) for row in rows])
+
+
+def terminal_supports_hyperlinks() -> bool:
+    """
+    Detect whether the terminal renders OSC 8 hyperlinks.
+
+    On Windows, legacy cmd.exe/conhost does not support them; Windows
+    Terminal sets WT_SESSION and the VS Code terminal sets
+    TERM_PROGRAM=vscode. Other platforms are assumed to use a modern
+    terminal.
+    """
+    if sys.platform == "win32":
+        return bool(os.environ.get("WT_SESSION")) or os.environ.get("TERM_PROGRAM") == "vscode"
+    return True
 
 
 def display_pipelines_tabular(pipelines: List[Dict[str, Any]], title: str = "Running", print_header: bool = True, polling_interval_minutes: int = 10) -> None:
@@ -511,52 +531,50 @@ def display_pipelines_tabular(pipelines: List[Dict[str, Any]], title: str = "Run
         polling_interval_minutes: The polling interval for calculating next poll time (default: 10).
 
     Note:
-        When title is "Finished Pipelines", the table includes a "Finish Time" column.
+        When title is "Finished", the table includes a "Finish Time" column.
         Otherwise, it shows a simplified table with just ID, Name, Status, and Duration.
+        Build IDs are clickable hyperlinks in terminals that support them; where
+        they are not (e.g. legacy cmd.exe), plain URLs are printed below the table.
     """
     if print_header:
-        # Print next poll timestamp based on polling interval
         now = datetime.now(timezone.utc).astimezone()
-        from datetime import timedelta
         next_poll = now + timedelta(minutes=polling_interval_minutes)
         print(f"Next poll: {next_poll.strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"--- {title} Pipelines ---")
-    
+
     if not pipelines:
         print(f"No {title.lower()} pipelines found.\n")
         return
-    
-    # Prepare data rows with clickable build IDs
+
+    supports_links = terminal_supports_hyperlinks()
+    show_finish_time = title == "Finished"
+    headers = ["#", "ID", "Name", "Status"]
+    if show_finish_time:
+        headers.append("Finish Time")
+    headers.append("Duration")
+
     data = []
+    links: List[Tuple[str, str]] = []
     for i, run in enumerate(pipelines, 1):
         info = format_pipeline_info(run)
-        # Format build ID with hyperlink - click to open in browser
-        build_link = f"\033]8;;{info['build_url']}\033\\{info['id']}\033]8;;\033\\"
-        if title == "Finished Pipelines" and info['finish_time_str']:
-            data.append([
-                str(i),
-                build_link,
-                info['name'],
-                info['status'],
-                info['finish_time_str'],
-                info['duration']
-            ])
+        build_id = str(info["id"])
+        if supports_links and info["build_url"]:
+            id_cell = f"\033]8;;{info['build_url']}\033\\{build_id}\033]8;;\033\\"
         else:
-            data.append([
-                str(i),
-                build_link,
-                info['name'],
-                info['status'],
-                info['duration']
-            ])
-    
-    # Build table using tabulate
-    if title == "Finished Pipelines":
-        headers = ["#", "ID", "Name", "Status", "Finish Time", "Duration"]
-    else:
-        headers = ["#", "ID", "Name", "Status", "Duration"]
-    table = tabulate(data, headers=headers, tablefmt="pipe")
-    print(f"\n{table}")
+            id_cell = build_id
+            if info["build_url"]:
+                links.append((build_id, info["build_url"]))
+        row = [str(i), id_cell, info["name"], info["status"]]
+        if show_finish_time:
+            row.append(info["finish_time_str"])
+        row.append(info["duration"])
+        data.append(row)
+
+    print(f"\n{render_table(headers, data)}")
+    if links:
+        print("Build links (paste into a browser):")
+        for build_id, url in links:
+            print(f"  {build_id}: {url}")
     print()
 
 
@@ -571,16 +589,6 @@ def clear_screen() -> None:
     os.system('cls' if sys.platform == 'win32' else 'clear')
 
 
-def open_build_in_browser(build_url: str) -> None:
-    """
-    Open build URL in the default browser.
-
-    Args:
-        build_url: The URL of the Azure DevOps build to open in the browser.
-    """
-    webbrowser.open(build_url)
-
-
 def main() -> None:
     """
     Main entry point for the pipeline watcher CLI.
@@ -588,72 +596,23 @@ def main() -> None:
     This function sets up the argument parser, handles command-line arguments,
     and routes execution to the appropriate subcommand handler (init or run).
     """
-    import argparse
-    
     parser = argparse.ArgumentParser(
         description="Monitor Azure DevOps pipelines for the currently logged-in user"
     )
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
-    
-    # Init command
+
     init_parser = subparsers.add_parser("init", help="Initialize configuration")
     init_parser.add_argument("--org", "-o", help="Azure DevOps organization name")
     init_parser.add_argument("--project", "-p", help="Azure DevOps project name")
-    
-    # Run command
+
     subparsers.add_parser("run", help="Run pipeline watcher (default)")
-    
+
     args = parser.parse_args()
-    
+
     if args.command == "init":
         init_config(organization=args.org, project=args.project)
-        return
-    elif args.command is None:
-        # Default to run command
+    else:
         run_watcher()
-    elif args.command == "run":
-        run_watcher()
-
-
-def refresh_access_token_if_needed(credential: Any, org_name: str, max_retries: int = 3) -> tuple[str, Any]:
-    """
-    Refresh access token if it's about to expire or if we get a 401/403 error.
-    
-    Azure access tokens typically expire after 1 hour. We'll check if the token
-    is close to expiring and refresh it if needed. If refresh fails, creates a
-    fresh credential and retries.
-    
-    Args:
-        credential: The DefaultAzureCredential instance to use for token refresh.
-        org_name: Azure DevOps organization name (for error messages).
-        max_retries: Maximum number of retry attempts (default: 3).
-    
-    Returns:
-        A tuple of (access_token_string, credential_instance).
-        The credential instance may be newly created if the original failed.
-    
-    Raises:
-        Exception: If all retry attempts fail.
-    """
-    import time
-    
-    for attempt in range(max_retries):
-        try:
-            token = credential.get_token("499b84ac-1321-427f-aa17-267ca6975798/.default")
-            return token.token, credential
-        except Exception as e:
-            if attempt < max_retries - 1:
-                # Create a fresh credential and retry
-                print(f"Warning: Token refresh failed (attempt {attempt + 1}/{max_retries}). Creating fresh credential...")
-                print(f"Details: {e}")
-                time.sleep(1)  # Brief pause before retry
-                credential = DefaultAzureCredential()
-            else:
-                # Final attempt failed
-                print(f"Error: Failed to get/refresh Azure access token after {max_retries} attempts.")
-                print("Please run 'az login' to authenticate with Azure.")
-                print(f"Details: {e}")
-                raise
 
 
 def run_watcher() -> None:
@@ -663,8 +622,8 @@ def run_watcher() -> None:
     This function is the main execution loop of the pipeline watcher. It:
     1. Loads configuration from config.json
     2. Gets Azure DevOps organization and project settings
-    3. Fetches the current user's access token
-    4. Displays running and finished pipelines
+    3. Gets the current user's access token
+    4. Fetches builds once per poll and displays running and finished pipelines
     5. Enters an infinite polling loop to monitor for new pipelines
 
     The watcher continuously monitors for:
@@ -675,81 +634,92 @@ def run_watcher() -> None:
         This function runs indefinitely until interrupted by Ctrl+C.
     """
     config = load_config()
-    
+
     azure_config = config.get("azure_devops", {})
     org_name = azure_config.get("organization")
     project_name = azure_config.get("project")
-    
-    # Get polling interval from config, default to 10 minutes
+
     polling_interval_minutes = config.get("polling_interval_minutes", 10)
-    
+
     if not org_name or not project_name:
         print("Error: Organization and project must be specified in config.json")
         print("Please run 'pipeline-watcher init' first.")
         sys.exit(1)
-    
+
     org_url = f"https://dev.azure.com/{org_name}"
-    
+
     print(f"Azure DevOps Pipeline Watcher v{__version__}")
     print(f"Organization: {org_url}")
     print(f"Project: {project_name}")
     print(f"Polling Interval: {polling_interval_minutes} minutes")
     print("-" * 50)
-    
-    # Create credential once at the start
-    credential = DefaultAzureCredential()
-    
-    # Get current user info first
-    user_email, user_name = get_current_user_info()
-    print(f"Current User: {user_email}")
+
+    user = get_current_user_info()
+    print(f"Current User: {user[0]}")
     print("-" * 50)
-    
-    # Track all finished pipelines seen since script started
-    finished_pipelines_history = {}  # Dict mapping pipeline_id -> pipeline data
-    script_start_time = datetime.now(timezone.utc)  # Track when script started
-    
-    # Get access token and display initial pipeline status
-    try:
-        access_token, credential = get_access_token(credential)
-    except Exception:
-        sys.exit(1)
-    
-    # List running pipelines and display in tabular format
-    running_pipelines = list_running_pipelines(org_name, project_name, access_token, user_email, user_name)
-    display_pipelines_tabular(running_pipelines, title="Running", print_header=True, polling_interval_minutes=polling_interval_minutes)
-    
-    # Get all finished pipelines since script started and store in history
-    finished_pipelines = list_finished_pipelines(org_name, project_name, access_token, user_email, user_name, since_time=script_start_time)
-    for pipeline in finished_pipelines:
-        pipeline_id = pipeline.get('id')
-        finished_pipelines_history[pipeline_id] = pipeline
-    display_pipelines_tabular(list(finished_pipelines_history.values()), title="Finished Pipelines", print_header=False, polling_interval_minutes=polling_interval_minutes)
-    
-    # Start polling loop (runs continuously to monitor both running and new finished pipelines)
-    print(f"\nStarting poll loop (every {polling_interval_minutes} minutes). Press Ctrl+C to exit.\n")
-    
-    while True:
-        time.sleep(polling_interval_minutes * 60)  # Convert minutes to seconds
-        clear_screen()
-        
-        # Refresh access token if needed before making API calls
+
+    credential = DefaultAzureCredential()
+    access_token, credential = get_access_token(credential)
+
+    def fetch_with_auth() -> List[Dict[str, Any]]:
+        nonlocal credential, access_token
         try:
-            access_token, credential = refresh_access_token_if_needed(credential, org_name)
-        except Exception:
-            sys.exit(1)
-        
-        # Get all finished pipelines since script started and check for new ones
-        finished_pipelines = list_finished_pipelines(org_name, project_name, access_token, user_email, user_name, since_time=script_start_time)
-        
-        # Check for new finished pipelines (those not in history)
+            return fetch_builds(org_name, project_name, access_token)
+        except AuthError:
+            access_token, credential = get_access_token(None)
+            return fetch_builds(org_name, project_name, access_token)
+
+    def get_builds_or_warn() -> List[Dict[str, Any]]:
+        try:
+            return fetch_with_auth()
+        except Exception as e:
+            print(f"Error: Failed to fetch builds: {e}")
+            return []
+
+    finished_pipelines_history: Dict[Any, Dict[str, Any]] = {}
+    script_start_time = datetime.now(timezone.utc)
+    notification_floor = script_start_time
+
+    builds = get_builds_or_warn()
+
+    for pipeline in builds:
+        if not is_finished_build(pipeline) or not requested_by_user(pipeline, user):
+            continue
+        finish_time = parse_iso_datetime(pipeline.get('finishTime'))
+        if finish_time is None or ensure_utc(finish_time) < script_start_time:
+            continue
+        finished_pipelines_history[pipeline.get('id')] = pipeline
+
+    running_pipelines = [b for b in builds if is_running_build(b) and requested_by_user(b, user)]
+    display_pipelines_tabular(running_pipelines, title="Running", print_header=True, polling_interval_minutes=polling_interval_minutes)
+    display_pipelines_tabular(list(finished_pipelines_history.values()), title="Finished", print_header=False, polling_interval_minutes=polling_interval_minutes)
+
+    print(f"\nStarting poll loop (every {polling_interval_minutes} minutes). Press Ctrl+C to exit.\n")
+
+    while True:
+        time.sleep(polling_interval_minutes * 60)
+        clear_screen()
+
+        builds = get_builds_or_warn()
+
         new_finished_pipelines = []
-        for pipeline in finished_pipelines:
+        for pipeline in builds:
+            if not is_finished_build(pipeline) or not requested_by_user(pipeline, user):
+                continue
+            finish_time = parse_iso_datetime(pipeline.get('finishTime'))
+            if finish_time is None:
+                continue
+            finish_time = ensure_utc(finish_time)
+            if finish_time < notification_floor:
+                continue
             pipeline_id = pipeline.get('id')
             if pipeline_id not in finished_pipelines_history:
                 new_finished_pipelines.append(pipeline)
                 finished_pipelines_history[pipeline_id] = pipeline
-        
-        # Play notification if new pipelines finished
+            if finish_time > notification_floor:
+                notification_floor = finish_time
+        finished_pipelines_history = trim_finished_history(finished_pipelines_history)
+
         if new_finished_pipelines:
             print(f"\n{'=' * 50}")
             print(f"NOTIFICATION: New pipeline(s) finished!")
@@ -759,13 +729,10 @@ def run_watcher() -> None:
                 print(f"  - [{info['status'].upper()}] {info['name']} (ID: {info['id']})")
             print(f"{'=' * 50}\n")
             play_notification()
-        
-        # Re-fetch pipelines with fresh token
-        running_pipelines = list_running_pipelines(org_name, project_name, access_token, user_email, user_name)
+
+        running_pipelines = [b for b in builds if is_running_build(b) and requested_by_user(b, user)]
         display_pipelines_tabular(running_pipelines, title="Running", polling_interval_minutes=polling_interval_minutes)
-        
-        # Display all finished pipelines from history
-        display_pipelines_tabular(list(finished_pipelines_history.values()), title="Finished Pipelines", print_header=False, polling_interval_minutes=polling_interval_minutes)
+        display_pipelines_tabular(list(finished_pipelines_history.values()), title="Finished", print_header=False, polling_interval_minutes=polling_interval_minutes)
 
 
 if __name__ == "__main__":

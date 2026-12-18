@@ -1,5 +1,4 @@
 # Dependencies
 python-dateutil
-tabulate
 requests
 azure-identity
