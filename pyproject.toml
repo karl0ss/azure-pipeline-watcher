@@ -1,0 +1,21 @@
+[tool.poetry]
+name = "azure-pipeline-watcher"
+version = "1.0.1"
+description = "Monitor Azure DevOps pipelines for the currently logged-in user"
+authors = ["Karl Hudgell <karl@k-world.me.uk>"]
+readme = "README.md"
+packages = [{ include = "azure_pipeline_watcher" }]
+
+[tool.poetry.dependencies]
+python = ">=3.8"
+python-dateutil = "*"
+requests = "*"
+azure-identity = "*"
+
+[tool.poetry.scripts]
+pipeline-watcher = "azure_pipeline_watcher.cli:main"
+azure-pipeline-watcher = "azure_pipeline_watcher.cli:main"
+
+[build-system]
+requires = ["poetry-core>=1.0.0"]
+build-backend = "poetry.core.masonry.api"
